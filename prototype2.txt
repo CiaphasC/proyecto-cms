@@ -1,0 +1,291 @@
+Quieres un sistema profesional con esta capacidad:
+
+Tener muchos proyectos frontend desplegados en Vercel (como ya haces).
+Tener un CMS central para editar contenido de esos proyectos desde un solo panel.
+Poder hacer cambios instantáneos para contenido (textos, imágenes, orden).
+Poder hacer cambios estructurales (nuevas vistas, layout, componentes) con flujo de código y PR.
+Usar stack gratis o muy bajo costo con:
+Vercel para frontend y panel CMS.
+Koyeb para backend API.
+TiDB Cloud para base de datos.
+Cloudflare R2 para imágenes.
+Eso, técnicamente, es un Headless CMS multi-sitio con publicación híbrida.
+
+2) Nombre recomendado
+Nombre del producto (global): Ciaphas Studio Platform
+
+Nombres de componentes:
+
+ciaphas-studio
+Panel CMS (Next.js en Vercel).
+
+ciaphas-content-api
+Backend (NestJS/Node TS en Koyeb).
+
+ciaphas-content-contract
+Contrato tipado (schemas Zod + tipos TS).
+
+ciaphas-media
+Bucket R2 + dominio media.
+
+ciaphas-site-adapter
+Pequeña capa en cada frontend para consumir contenido.
+
+3) Arquitectura final (la correcta para tu caso)
+                +------------------------+
+                |    Editor (tú/equipo)  |
+                +-----------+------------+
+                            |
+                            v
+                +------------------------+
+                | ciaphas-studio         |
+                | Next.js en Vercel      |
+                +-----------+------------+
+                            |
+                            v
+                +------------------------+
+                | ciaphas-content-api    |
+                | NestJS en Koyeb        |
+                +----+--------------+----+
+                     |              |
+                     v              v
+          +----------------+   +------------------+
+          | TiDB Cloud     |   | Cloudflare R2    |
+          | contenido/data |   | imágenes/media   |
+          +----------------+   +------------------+
+                     |
+                     v
+          +-------------------------------+
+          | Fronts en Vercel (varios)     |
+          | portfolio-1, portfolio-2, ... |
+          +-------------------------------+
+Flujo para cambios de código profundo:
+
+CMS -> API -> GitHub (branch + PR) -> Vercel Preview -> Merge -> Deploy Prod
+4) Modelo de operación (lo más importante)
+Regla maestra:
+
+Contenido vive en TiDB/R2.
+Estructura vive en GitHub.
+Tabla de decisión:
+
+Tipo de cambio	Dónde se guarda	¿Requiere push?	¿Requiere deploy?	Tiempo
+Cambiar texto	TiDB	No	No	Casi inmediato
+Cambiar imagen	R2 + TiDB metadata	No	No	Casi inmediato
+Reordenar proyectos	TiDB	No	No	Casi inmediato
+Mostrar/ocultar sección	TiDB	No	No	Casi inmediato
+Cambiar espaciado por preset	TiDB	No	No	Casi inmediato
+Nueva sección real	GitHub	Sí	Sí	Minutos
+Cambiar layout CSS libre	GitHub	Sí	Sí	Minutos
+Nuevo componente animado	GitHub	Sí	Sí	Minutos
+5) Cómo se verá dentro del CMS (visualización real)
+El CMS tendrá 3 modos de vista:
+
+Published View
+Muestra la versión pública en producción.
+
+Draft View
+Muestra borrador sin publicar.
+
+PR View
+Muestra preview de rama (Vercel preview deployment).
+
+Diagrama:
+
++---------------------------------------------------------------+
+| ciaphas-studio                                                |
+|---------------------------------------------------------------|
+| Editor de bloques/forms      | Preview panel (iframe/webview)|
+|-----------------------------|---------------------------------|
+| Hero, Projects, Contact     | Published URL                  |
+| Drag orden de secciones     | Draft URL con token            |
+| Subida de imagen            | PR Preview URL                 |
++---------------------------------------------------------------+
+6) Drag and drop de componentes (sin romper diseño)
+Implementación profesional por niveles:
+
+Nivel 1: arrastrar bloques (hero, projects, contact).
+Nivel 2: arrastrar items internos (tarjetas de proyectos).
+Nivel 3: cambiar variantes (layoutVariant), no CSS libre.
+No recomendaría al inicio un canvas completamente libre tipo Figma runtime.
+Eso dispara complejidad y deuda técnica.
+
+7) Esquema de datos (TiDB Cloud)
+Modelo mínimo recomendado:
+
+Tabla	Propósito
+sites	Registro de cada frontend (slug, URL Vercel, repo)
+pages	Páginas por sitio (home, about, etc.)
+page_versions	Versiones draft/published con JSON
+assets	Archivos subidos a R2 y metadata
+audit_log	Trazabilidad de cambios
+users	Usuarios de CMS
+site_members	Permisos por sitio
+Columnas clave:
+
+sites
+Campo	Tipo	Nota
+id	bigint pk	
+slug	varchar unique	identificador del sitio
+name	varchar	nombre comercial
+vercel_prod_url	varchar	URL producción
+github_repo	varchar	repo de estructura
+page_versions
+Campo	Tipo	Nota
+id	bigint pk	
+page_id	bigint fk	
+status	enum	draft, published, archived
+schema_version	int	versionado de contrato
+version_num	int	version incremental
+content_json	json	bloques serializados
+created_by	varchar	usuario
+created_at	timestamp	
+assets
+Campo	Tipo	Nota
+id	bigint pk	
+site_id	bigint fk	
+r2_bucket	varchar	bucket
+r2_key	varchar	key de objeto
+public_url	varchar	URL final CDN
+content_type	varchar	image/webp etc
+bytes	bigint	tamaño
+created_at	timestamp	
+8) Contrato de contenido (schema estable)
+Ejemplo recomendado:
+
+{
+  "schemaVersion": 1,
+  "page": "home",
+  "blocks": [
+    {
+      "id": "hero-main",
+      "type": "hero.v1",
+      "order": 1,
+      "enabled": true,
+      "data": {
+        "title": "SYSTEMS ENGINEER",
+        "subtitle": "Arquitectura de software"
+      }
+    },
+    {
+      "id": "projects-main",
+      "type": "projects.v1",
+      "order": 2,
+      "enabled": true,
+      "data": {
+        "layoutVariant": "masonry-a",
+        "items": [
+          {
+            "id": "p1",
+            "title": "Proyecto X",
+            "iconKey": "briefcase",
+            "imageAssetId": 120
+          }
+        ]
+      }
+    }
+  ]
+}
+Reglas de ingeniería:
+
+Nunca guardar componentes React en DB.
+Nunca guardar funciones en DB.
+type siempre versionado (hero.v1).
+iconKey en datos, mapeado a icono en frontend.
+9) API del backend (NestJS en Koyeb)
+Tabla de endpoints:
+
+Método	Endpoint	Uso
+GET	/public/:siteSlug/pages/:pageSlug	front público consume versión publicada
+GET	/admin/sites/:siteId/pages/:slug/draft	traer borrador
+PUT	/admin/sites/:siteId/pages/:slug/draft	guardar borrador
+POST	/admin/sites/:siteId/pages/:slug/publish	publicar
+POST	/admin/assets/presign-upload	firmar subida a R2
+POST	/admin/assets/complete-upload	confirmar asset y guardar metadata
+POST	/admin/github/create-structural-pr	crear PR para cambios de código
+10) Flujo completo de imagen con R2
+1) CMS pide URL firmada a API
+2) API genera presigned PUT URL (R2 S3-compatible)
+3) Browser sube imagen directo a R2
+4) CMS llama complete-upload
+5) API guarda metadata en TiDB
+6) Front usa public_url con dominio custom
+Requisitos de seguridad:
+
+CORS correcto en bucket.
+URL firmada corta (10-15 min).
+Validar tipo y tamaño antes de firmar.
+Guardar hash/checksum si quieres deduplicación.
+11) Flujo de publicación de contenido (instantáneo)
+Editor -> Save Draft -> TiDB (draft)
+Editor -> Preview Draft -> Front pide draft con token
+Editor -> Publish -> TiDB mueve puntero published_version
+Front público -> siguiente request trae contenido nuevo
+Esto no necesita deploy si el front lee runtime.
+
+12) Flujo de cambio estructural (con PR)
+Editor propone "nueva vista"
+-> CMS crea branch en GitHub
+-> API escribe archivos/cambios (o abre PR para dev)
+-> Vercel genera preview deployment
+-> revisión
+-> merge
+-> deploy producción
+13) Estructura de repos recomendada
+Opción que recomiendo (3 repos + tus fronts):
+
+github.com/CiaphasC/ciaphas-studio
+github.com/CiaphasC/ciaphas-content-api
+github.com/CiaphasC/ciaphas-content-contract
+github.com/CiaphasC/<cada-frontend-existente>
+Contrato compartido:
+
+ciaphas-content-contract exporta schemas Zod y tipos TS.
+API valida contra esos schemas.
+Front usa esos mismos tipos para render.
+14) Fases (plan serio de ejecución)
+Fase	Duración	Entregable	Estado esperado
+F0 Diseño	3-5 días	contrato, alcance, decisiones	base técnica cerrada
+F1 Backend base	5-8 días	CRUD draft/publish + auth + TiDB	API estable
+F2 Media R2	3-4 días	presigned uploads + metadata	subida funcionando
+F3 CMS UI	6-10 días	editor, reorder, preview	uso interno
+F4 Front adapter	4-7 días por front	consumo runtime + fallback	cambios instantáneos
+F5 Multi-sitio	4-6 días	selector sitio + permisos	centralizado
+F6 Git/PR flow	4-7 días	cambios estructurales por PR	pipeline completo
+F7 Hardening	5-8 días	logs, métricas, pruebas, rollback	producción robusta
+15) Matriz de seguridad y calidad
+Dominio	Medida mínima
+Auth	OAuth GitHub + sesiones seguras
+API	JWT corto, rate limit, CORS allowlist
+DB	migraciones versionadas y backups lógicos
+Media	presigned URLs, validación MIME/bytes
+Auditoría	audit_log obligatorio
+Calidad	tests contrato, tests API, smoke tests
+Operación	alertas por cuotas TiDB/R2/Koyeb
+16) Qué será “profesional” en tu implementación
+Definición objetiva:
+
+Contratos versionados y compartidos.
+Distinción estricta entre contenido y estructura.
+Preview real de draft y de PR.
+Auditoría completa por cambio.
+Rollback simple por versión.
+Pipeline de publicación reproducible.
+Observabilidad y límites monitorizados.
+17) Riesgos reales y mitigación
+Riesgo	Efecto	Mitigación
+Cuota TiDB agotada	throttling/conexiones fallidas	alertas RU + límites por endpoint
+R2 sin CORS correcto	fallan uploads browser	política CORS probada por ambiente
+Esquema sin versionado	roturas de render	schemaVersion + migradores
+Contenido inválido	pantalla rota	validación Zod antes de guardar/publicar
+Concurrencia en GitHub API	PR/commit conflictivo	cola serial de mutaciones
+18) Resultado final que tú quieres (definición final)
+Quieres un sistema llamado Ciaphas Studio Platform que haga esto:
+
+Editar desde un panel central todos tus sitios desplegados en Vercel.
+Ver preview inmediato de borradores y producción.
+Cambiar contenido sin push ni deploy.
+Subir imágenes a R2 con control de seguridad.
+Ejecutar cambios estructurales por PR y preview deployment.
+Mantener historial, trazabilidad y rollback profesional.
+Eso es exactamente el producto que estás describiendo.

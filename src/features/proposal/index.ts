@@ -1,0 +1,1 @@
+export { ProposalDashboard } from './ProposalDashboard';

@@ -1,0 +1,259 @@
+Arquitectura completa (investigada) para tu CMS multi‑sitio con Vercel + Koyeb + TiDB Cloud + Cloudflare R2
+Validado con documentación oficial al 24 de febrero de 2026.
+
+1) Qué necesitas exactamente
+Capa	Servicio	Para qué
+Front público	Vercel (uno por proyecto)	Seguir desplegando cada portafolio como ahora
+Panel CMS	Vercel (proyecto aparte)	UI de edición, preview y publicación
+Backend CMS	Koyeb	API segura, auth, reglas de negocio, presigned URLs, publicación
+Base de datos	TiDB Cloud Starter	Guardar contenido, versiones, auditoría, multi-sitio
+Media	Cloudflare R2	Guardar imágenes y servirlas por dominio propio
+Código estructural	GitHub + Vercel Git	PRs para cambios de layout/componente
+2) Lo que investigué y qué implica
+Dato confirmado	Impacto arquitectónico	Fuente
+Vercel Hobby: 100 deploys/día y 32 builds/hora	No conviene disparar rebuild por cada cambio de texto	https://vercel.com/docs/limits
+Vercel Cron Hobby: 100 cron jobs, pero ejecución diaria y precisión horaria	Jobs frecuentes no deben depender de Hobby	https://vercel.com/docs/cron-jobs/usage-and-pricing
+Vercel Functions (Node): Hobby hasta 300s y 2GB	Backend ligero puede vivir en Vercel; jobs largos mejor backend dedicado	https://vercel.com/docs/functions/limitations
+Deploy Hooks limitados (5 por proyecto en Hobby/Pro)	No usar hooks como mecanismo principal de publicación	https://vercel.com/docs/deploy-hooks
+Vercel GitHub: preview URL por PR y deploy por push	Ideal para cambios de código estructural	https://vercel.com/docs/git/vercel-for-github
+TiDB Starter: 5 clusters free por org; por cluster 5 GiB row + 5 GiB column + 50M RU/mes	Tu CMS puede iniciar gratis, pero con vigilancia de cuota	https://docs.pingcap.com/tidbcloud/serverless-limitations/
+Al exceder cuota TiDB: niega nuevas conexiones y throttling en existentes	Necesitas alertas y límites internos de uso	https://docs.pingcap.com/tidbcloud/serverless-limitations/
+TiDB Branching: free, 10 GiB por branch de cluster free, 5 branches por org por defecto	Útil para previews de DB por rama, con límite estricto	https://docs.pingcap.com/tidbcloud/branch-overview/
+R2 free: 10 GB‑month, 1M Class A, 10M Class B, egress free	Muy buen reemplazo de Cloudinary para storage puro	https://developers.cloudflare.com/r2/pricing/
+r2.dev es para no‑producción y rate-limited	En producción usa dominio custom (media.tudominio.com)	https://developers.cloudflare.com/r2/buckets/public-buckets/
+Upload cliente recomendado: presigned URL S3	No exponer claves R2 al navegador	https://developers.cloudflare.com/r2/objects/upload-objects/
+Presigned URL + browser requiere CORS correcto	Sin CORS, fallan uploads aunque la firma sea válida	https://developers.cloudflare.com/r2/buckets/cors/
+Koyeb Starter: $0 + free tier; pricing actual indica 1 web service + 1 postgres	Tu backend CMS cabe en plan inicial, con límites	https://www.koyeb.com/pricing
+Koyeb free instances fuera de service mesh interno	No diseñar dependencias internas de red en free	https://www.koyeb.com/docs/reference/service-mesh-and-discovery
+GitHub REST: 5,000 req/h autenticado; límite secundario de concurrencia	Publicación al repo debe ser serializada y con backoff	https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+GitHub contents API: conflictos si haces update/delete en paralelo	Commits de contenido uno por uno	https://docs.github.com/en/rest/repos/contents
+Next Draft Mode y revalidation on-demand	Preview de borradores sin rebuild	https://nextjs.org/docs/app/building-your-application/configuring/draft-mode
+Inferencia importante: para tu caso (muchos fronts en Vercel), el patrón más robusto es contenido runtime en DB + código estructural por PR.
+
+3) Arquitectura objetivo (final)
+[Editor]
+   |
+   v
+[CMS UI (Next.js) - Vercel]
+   |
+   v
+[CMS API (NestJS/Node TS) - Koyeb]
+   |                    |                     |
+   v                    v                     v
+[TiDB Cloud]      [Cloudflare R2]      [GitHub API (opcional)]
+   |
+   v
+[Fronts en Vercel (uno por repo, SITE_ID)]
+4) Flujo de cambios: instantáneo vs no instantáneo
+A) Cambio de contenido (texto/imagen/orden)
+CMS -> API -> TiDB/R2 -> Front lee API runtime -> visible casi inmediato (sin deploy)
+
+B) Cambio estructural (nuevo layout/componente)
+CMS -> API -> GitHub branch+PR -> Vercel preview -> merge -> deploy prod
+5) Qué se guardará dónde
+Tipo de cambio	TiDB/R2	GitHub	Deploy
+Texto y links	Sí	No	No
+Imagen	Sí (R2)	No	No
+Orden de bloques/cards	Sí	No	No
+Mostrar/ocultar sección	Sí	No	No
+Nueva vista o componente	No	Sí	Sí
+CSS estructural nuevo	No	Sí	Sí
+6) Esquema de datos (TiDB) recomendado
+CREATE TABLE sites (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  slug VARCHAR(80) NOT NULL UNIQUE,
+  name VARCHAR(120) NOT NULL,
+  vercel_prod_url VARCHAR(255) NOT NULL,
+  github_repo VARCHAR(255) NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE pages (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  site_id BIGINT NOT NULL,
+  slug VARCHAR(80) NOT NULL,
+  draft_version_id BIGINT NULL,
+  published_version_id BIGINT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_site_page (site_id, slug)
+);
+
+CREATE TABLE page_versions (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  page_id BIGINT NOT NULL,
+  status ENUM('draft','published','archived') NOT NULL,
+  schema_version INT NOT NULL DEFAULT 1,
+  version_num INT NOT NULL,
+  content_json JSON NOT NULL,
+  created_by VARCHAR(120) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE assets (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  site_id BIGINT NOT NULL,
+  r2_bucket VARCHAR(120) NOT NULL,
+  r2_key VARCHAR(500) NOT NULL,
+  public_url VARCHAR(700) NOT NULL,
+  content_type VARCHAR(100) NOT NULL,
+  bytes BIGINT NULL,
+  created_by VARCHAR(120) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_bucket_key (r2_bucket, r2_key)
+);
+
+CREATE TABLE audit_log (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  site_id BIGINT NOT NULL,
+  actor VARCHAR(120) NOT NULL,
+  action VARCHAR(80) NOT NULL,
+  entity VARCHAR(80) NOT NULL,
+  entity_id BIGINT NULL,
+  before_json JSON NULL,
+  after_json JSON NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+7) Contrato de contenido (estable y versionado)
+{
+  "schemaVersion": 1,
+  "page": "home",
+  "blocks": [
+    {
+      "id": "hero-main",
+      "type": "hero.v1",
+      "order": 1,
+      "enabled": true,
+      "data": {
+        "title": "SYSTEMS ENGINEER",
+        "subtitle": "Arquitectura y producto"
+      }
+    },
+    {
+      "id": "projects-main",
+      "type": "projects.v1",
+      "order": 2,
+      "enabled": true,
+      "data": {
+        "layoutVariant": "masonry-a",
+        "items": []
+      }
+    }
+  ]
+}
+Reglas:
+
+Siempre schemaVersion.
+Tipos versionados (hero.v1).
+Nada de componentes React en DB.
+Guardar iconKey, no LucideIcon.
+8) API del backend CMS
+Método	Endpoint	Uso
+GET	/public/:siteSlug/pages/:pageSlug	Front público consume contenido publicado
+GET	/admin/sites/:siteId/pages/:pageSlug/draft	Editor obtiene draft
+PUT	/admin/sites/:siteId/pages/:pageSlug/draft	Guardar draft
+POST	/admin/sites/:siteId/pages/:pageSlug/publish	Publicar draft a published
+POST	/admin/assets/presign-upload	Generar URL firmada R2
+POST	/admin/assets/complete-upload	Confirmar subida y persistir metadata
+POST	/admin/github/create-pr	Flujo opcional de cambios estructurales
+9) Upload de imágenes con R2 (sin exponer secretos)
+1) CMS -> Backend: pide presigned URL
+2) Backend -> CMS: devuelve PUT URL temporal + key
+3) CMS -> R2: sube archivo directo
+4) CMS -> Backend: confirma upload
+5) Backend -> TiDB: guarda metadata y URL pública
+Claves:
+
+Endpoint S3: https://<ACCOUNT_ID>.r2.cloudflarestorage.com.
+Producción por dominio custom, no r2.dev.
+CORS obligatorio para browser uploads.
+Si cambias CORS con tráfico activo, purga cache de hostname.
+10) Preview dentro del CMS
+Tipo	URL	Para qué
+Published	https://site.vercel.app	Ver estado real
+Draft	https://site.vercel.app?preview_token=...	Ver borrador sin publicar
+PR Preview	URL preview de Vercel PR	Ver cambios de código antes de merge
+11) Drag and drop de “componentes” (correcto)
+Haz esto:
+
+Drag de bloques completos.
+Drag de items dentro del bloque.
+Variantes de layout por presets (layoutVariant).
+No hagas esto de inicio:
+
+Drag libre con coordenadas/canvas absoluto para todo.
+CSS arbitrario por usuario final.
+Edición visual sin guardrails.
+Inferencia: ese enfoque te da control editorial sin romper diseño.
+
+12) Cómo se adapta a tu repo actual
+Ahora tienes contenido en código:
+
+projects.ts (line 7)
+stack.ts (line 12)
+social.ts (line 12)
+HeroSection.tsx (line 29)
+Qué harás:
+
+Mantener UI/animaciones en React.
+Mover contenido a API runtime.
+Dejar esos archivos como fallback o seed inicial.
+Reemplazar tipos icon: LucideIcon por iconKey.
+13) Fases de implementación
+Fase	Objetivo	Entregable
+F0	Contrato y alcance	JSON schema + reglas de publicación
+F1	Backend base	API auth + CRUD draft/publish + auditoría
+F2	Media pipeline	Presigned upload R2 + tabla assets
+F3	CMS UI	Editor de bloques + drag/order + preview
+F4	Integración front 1	Tu portafolio leyendo contenido runtime
+F5	Multi-sitio	Selector de sitio + permisos por site
+F6	Flujo código	branch/PR automático para cambios estructurales
+F7	Hardening	logs, alertas de cuota, rollback, tests E2E
+14) Riesgos y mitigaciones
+Riesgo	Mitigación
+Agotar cuotas gratuitas	Alertas + compresión imágenes + límites por usuario
+R2 mal configurado (r2.dev)	Dominio custom + cache rules + CORS correcto
+Rotura por cambios de schema	Versionado + validación Zod en backend
+Concurrencia GitHub API	Escrituras seriales + retries exponenciales
+Dependencia de backend para todo	Cache HTTP en frontend + fallback de última versión
+15) Checklist operativo
+Crear cms-admin en Vercel.
+Crear backend cms-api en Koyeb.
+Crear cluster TiDB Starter.
+Crear bucket R2 + custom domain media.tudominio.com.
+Configurar CORS de bucket.
+Implementar presigned upload.
+Implementar public content API.
+Refactor del front para leer por SITE_SLUG.
+Añadir preview token flow.
+Añadir publish workflow y auditoría.
+Añadir flujo PR para cambios estructurales.
+Añadir alertas de cuota y errores.
+16) Fuentes oficiales usadas
+Vercel limits: https://vercel.com/docs/limits
+Vercel cron usage/pricing: https://vercel.com/docs/cron-jobs/usage-and-pricing
+Vercel functions limits: https://vercel.com/docs/functions/limitations
+Vercel deploy hooks: https://vercel.com/docs/deploy-hooks
+Vercel GitHub integration: https://vercel.com/docs/git/vercel-for-github
+TiDB limitations/quotas: https://docs.pingcap.com/tidbcloud/serverless-limitations/
+TiDB spend limit: https://docs.pingcap.com/tidbcloud/manage-serverless-spend-limit/
+TiDB branching quotas: https://docs.pingcap.com/tidbcloud/branch-overview/
+TiDB + Vercel integration: https://docs.pingcap.com/tidbcloud/integrate-tidbcloud-with-vercel/
+TiDB serverless driver: https://docs.pingcap.com/tidb/dev/serverless-driver/
+R2 pricing: https://developers.cloudflare.com/r2/pricing/
+R2 public buckets: https://developers.cloudflare.com/r2/buckets/public-buckets/
+R2 limits: https://developers.cloudflare.com/r2/platform/limits/
+R2 upload objects: https://developers.cloudflare.com/r2/objects/upload-objects/
+R2 CORS: https://developers.cloudflare.com/r2/buckets/cors/
+R2 S3 endpoint: https://developers.cloudflare.com/r2/get-started/s3/
+R2 tokens/auth: https://developers.cloudflare.com/r2/api/tokens/
+Koyeb pricing: https://www.koyeb.com/pricing
+Koyeb service mesh/discovery: https://www.koyeb.com/docs/reference/service-mesh-and-discovery
+GitHub rate limits: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+GitHub contents API: https://docs.github.com/en/rest/repos/contents
+GitHub pull requests API: https://docs.github.com/en/rest/pulls/pulls
+Next.js draft mode: https://nextjs.org/docs/app/building-your-application/configuring/draft-mode
+Next.js caching/revalidating: https://nextjs.org/docs/app/getting-started/caching-and-revalidating
+Si quieres, siguiente paso: te entrego el blueprint implementable (estructura de carpetas, tipos TS/Zod, SQL final, endpoints Nest, flujo de publish) listo para empezar a codificar en tu workspace.
+
+
+
